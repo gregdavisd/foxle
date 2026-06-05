@@ -1361,7 +1361,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <div class="modal">
             <h3>🦊 Welcome to {{.AppName}}</h3>
             <input type="text" id="usernameInput" placeholder="Enter username..." maxlength="30" autofocus>
-            <button class="modal-btn" onclick="doLogin()">Play as Guest</button>
+            <button class="modal-btn" onclick="doLogin()">Login</button>
             <button class="modal-btn secondary" onclick="closeLogin()">Cancel</button>
         </div>
     </div>
