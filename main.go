@@ -1,22 +1,32 @@
 package main
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
+	"os/signal"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
+	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/ini.v1"
 )
 
@@ -27,6 +37,7 @@ type Config struct {
 		Name      string
 		Port      string
 		SecretKey string
+		BaseURL   string
 	}
 	Database struct {
 		Host     string
@@ -56,6 +67,7 @@ func loadConfig(path string) (*Config, error) {
 	cfg.App.Name = app.Key("name").String()
 	cfg.App.Port = app.Key("port").String()
 	cfg.App.SecretKey = app.Key("secret_key").String()
+	cfg.App.BaseURL = app.Key("base_url").String()
 
 	db := iniCfg.Section("database")
 	cfg.Database.Host = db.Key("host").String()
@@ -90,8 +102,52 @@ func loadConfig(path string) (*Config, error) {
 	if cfg.Game.Timezone == "" {
 		cfg.Game.Timezone = "UTC"
 	}
+	cfg.App.BaseURL = normalizeBaseURL(cfg.App.BaseURL)
+
+	if len(strings.TrimSpace(cfg.App.SecretKey)) < 32 || strings.Contains(cfg.App.SecretKey, "change-in-production") {
+		return nil, fmt.Errorf("app.secret_key must be at least 32 chars and not a placeholder")
+	}
+	if strings.TrimSpace(cfg.Database.Password) == "" || cfg.Database.Password == "postgres" {
+		return nil, fmt.Errorf("database.password must be set to a non-default value")
+	}
 
 	return cfg, nil
+}
+
+func normalizeBaseURL(raw string) string {
+	base := strings.TrimSpace(raw)
+	if base == "" || base == "/" {
+		return "/"
+	}
+
+	if !strings.HasPrefix(base, "/") {
+		base = "/" + base
+	}
+
+	base = strings.TrimRight(base, "/")
+	if base == "" {
+		return "/"
+	}
+
+	return base
+}
+
+func withBase(baseURL, route string) string {
+	if route == "" {
+		route = "/"
+	}
+	if !strings.HasPrefix(route, "/") {
+		route = "/" + route
+	}
+
+	if baseURL == "/" {
+		return route
+	}
+	if route == "/" {
+		return baseURL + "/"
+	}
+
+	return baseURL + route
 }
 
 // ==================== WORD LIST ====================
@@ -167,6 +223,8 @@ type Database struct {
 	*sql.DB
 }
 
+var errInvalidCredentials = errors.New("invalid credentials")
+
 func NewDatabase(cfg *Config) (*Database, error) {
 	dsn := fmt.Sprintf(
 		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
@@ -202,11 +260,12 @@ func (d *Database) InitSchema(schemaPath string) error {
 	return err
 }
 
-func (d *Database) GetOrCreateUser(username string) (int, error) {
+func (d *Database) AuthenticateOrCreateUser(username, password string) (int, error) {
 	var id int
-	err := d.QueryRow("SELECT id FROM users WHERE username = $1", username).Scan(&id)
+	var storedHash sql.NullString
+	err := d.QueryRow("SELECT id, COALESCE(password_hash, '') FROM users WHERE username = $1", username).Scan(&id, &storedHash)
 	if err == sql.ErrNoRows {
-		hash, err := hashPassword(username)
+		hash, err := hashPassword(password)
 		if err != nil {
 			return 0, err
 		}
@@ -217,14 +276,23 @@ func (d *Database) GetOrCreateUser(username string) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		// Create default stats
-		_, err = d.Exec(
-			"INSERT INTO user_stats (user_id) VALUES ($1) ON CONFLICT DO NOTHING",
-			id,
-		)
+		_, err = d.Exec("INSERT INTO user_stats (user_id) VALUES ($1) ON CONFLICT DO NOTHING", id)
 		return id, err
 	}
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+
+	hash := strings.TrimSpace(storedHash.String)
+	if hash == "" {
+		return 0, errInvalidCredentials
+	}
+
+	if verifyPassword(password, hash) {
+		return id, nil
+	}
+
+	return 0, errInvalidCredentials
 }
 
 func (d *Database) GetStats(userID int) (*UserStats, error) {
@@ -245,11 +313,10 @@ func (d *Database) RecordGame(userID int, word string, attempts int, won bool, g
 		return nil
 	}
 
-	guessesJSON, _ := json.Marshal(guesses)
 	_, err := d.Exec(
 		`INSERT INTO games (user_id, word, attempts, won, guesses, game_type) 
 		 VALUES ($1, $2, $3, $4, $5, $6)`,
-		userID, word, attempts, won, guessesJSON, gameType,
+		userID, word, attempts, won, pq.Array(guesses), gameType,
 	)
 	if err != nil {
 		return err
@@ -329,12 +396,12 @@ func (d *Database) GetHistory(userID int, limit int) ([]GameResult, error) {
 	var results []GameResult
 	for rows.Next() {
 		var g GameResult
-		var guessesJSON []byte
-		err := rows.Scan(&g.Word, &g.Attempts, &g.Won, &guessesJSON, &g.Stats.LastPlayed, &g.IsWOTD)
+		var guesses pq.StringArray
+		err := rows.Scan(&g.Word, &g.Attempts, &g.Won, &guesses, &g.Stats.LastPlayed, &g.IsWOTD)
 		if err != nil {
 			continue
 		}
-		json.Unmarshal(guessesJSON, &g.Guesses)
+		g.Guesses = append([]string(nil), guesses...)
 		g.IsWOTD = false // simplified
 		results = append(results, g)
 	}
@@ -343,94 +410,220 @@ func (d *Database) GetHistory(userID int, limit int) ([]GameResult, error) {
 
 // ==================== SESSION MANAGEMENT ====================
 
-var sessionStore = struct {
-	sync.RWMutex
-	sessions map[string]*SessionInfo
-}{sessions: make(map[string]*SessionInfo)}
-
-var gameStore = struct {
-	sync.RWMutex
-	sessions map[string]*GameSession
-}{sessions: make(map[string]*GameSession)}
-
-func createSession(userID int, username string) (string, error) {
-	raw := make([]byte, 32)
+func randomTokenHex(n int) (string, error) {
+	raw := make([]byte, n)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
-	token := hex.EncodeToString(raw)
+	return hex.EncodeToString(raw), nil
+}
 
-	sessionStore.Lock()
-	sessionStore.sessions[token] = &SessionInfo{UserID: userID, Username: username, IsGuest: false}
-	sessionStore.Unlock()
+func signSessionID(sessionID string) string {
+	mac := hmac.New(sha256.New, []byte(appCfg.App.SecretKey))
+	mac.Write([]byte(sessionID))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
 
-	return token, nil
+func makeAuthToken(sessionID string) string {
+	return sessionID + "." + signSessionID(sessionID)
+}
+
+func parseAuthToken(token string) (string, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", false
+	}
+	expected := signSessionID(parts[0])
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(parts[1])) != 1 {
+		return "", false
+	}
+	return parts[0], true
+}
+
+func createSession(userID int, username string) (string, error) {
+	sessionID, err := randomTokenHex(24)
+	if err != nil {
+		return "", err
+	}
+
+	_, err = appDB.Exec(
+		`INSERT INTO user_sessions (id, user_id, username, is_guest, guest_history, expires_at)
+         VALUES ($1, $2, $3, FALSE, '[]'::jsonb, $4)`,
+		sessionID,
+		userID,
+		username,
+		time.Now().Add(365*24*time.Hour),
+	)
+	if err != nil {
+		return "", err
+	}
+
+	return makeAuthToken(sessionID), nil
 }
 
 func createGuestSession() (string, error) {
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
+	sessionID, err := randomTokenHex(24)
+	if err != nil {
 		return "", err
 	}
-	token := hex.EncodeToString(raw)
 
-	sessionStore.Lock()
-	sessionStore.sessions[token] = &SessionInfo{
-		IsGuest:   true,
-		ExpiresAt: time.Now().Add(7 * 24 * time.Hour),
+	_, err = appDB.Exec(
+		`INSERT INTO user_sessions (id, user_id, username, is_guest, guest_history, expires_at)
+         VALUES ($1, NULL, 'guest', TRUE, '[]'::jsonb, $2)`,
+		sessionID,
+		time.Now().Add(7*24*time.Hour),
+	)
+	if err != nil {
+		return "", err
 	}
-	sessionStore.Unlock()
 
-	return token, nil
+	return makeAuthToken(sessionID), nil
+}
+
+func loadSessionByToken(token string) (*SessionInfo, string) {
+	sessionID, ok := parseAuthToken(strings.TrimSpace(token))
+	if !ok {
+		return nil, ""
+	}
+
+	var info SessionInfo
+	var userID sql.NullInt64
+	var guestHistoryRaw []byte
+	err := appDB.QueryRow(
+		`SELECT user_id, username, is_guest, expires_at, COALESCE(guest_history, '[]'::jsonb)
+         FROM user_sessions WHERE id = $1`,
+		sessionID,
+	).Scan(&userID, &info.Username, &info.IsGuest, &info.ExpiresAt, &guestHistoryRaw)
+	if err == sql.ErrNoRows {
+		return nil, ""
+	}
+	if err != nil {
+		log.Printf("Failed to load session: %v", err)
+		return nil, ""
+	}
+
+	if time.Now().After(info.ExpiresAt) {
+		_, _ = appDB.Exec("DELETE FROM user_sessions WHERE id = $1", sessionID)
+		return nil, ""
+	}
+
+	if userID.Valid {
+		info.UserID = int(userID.Int64)
+	}
+	if len(guestHistoryRaw) > 0 {
+		_ = json.Unmarshal(guestHistoryRaw, &info.GuestHistory)
+	}
+
+	return &info, sessionID
 }
 
 func validateSession(token string) *SessionInfo {
-	sessionStore.RLock()
-	info := sessionStore.sessions[token]
-	sessionStore.RUnlock()
-
-	if info == nil {
-		return nil
-	}
-
-	if info.IsGuest && !info.ExpiresAt.IsZero() && time.Now().After(info.ExpiresAt) {
-		deleteSession(token)
-		return nil
-	}
-
+	info, _ := loadSessionByToken(token)
 	return info
 }
 
 func deleteSession(token string) {
-	sessionStore.Lock()
-	delete(sessionStore.sessions, token)
-	sessionStore.Unlock()
+	sessionID, ok := parseAuthToken(strings.TrimSpace(token))
+	if !ok {
+		return
+	}
+	_, _ = appDB.Exec("DELETE FROM user_sessions WHERE id = $1", sessionID)
 }
 
-func createGameSession(word string, isWOTD bool) (string, error) {
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
+func updateGuestHistory(sessionID string, history []GuestHistoryEntry) {
+	raw, err := json.Marshal(history)
+	if err != nil {
+		return
+	}
+	_, _ = appDB.Exec("UPDATE user_sessions SET guest_history = $1 WHERE id = $2", raw, sessionID)
+}
+
+func createGameSession(sessionID, word string, isWOTD bool) (string, error) {
+	gameID, err := randomTokenHex(24)
+	if err != nil {
 		return "", err
 	}
-	token := hex.EncodeToString(raw)
 
-	gameStore.Lock()
-	gameStore.sessions[token] = &GameSession{Word: word, IsWOTD: isWOTD, Attempts: 0, Guesses: []string{}, Results: [][]int{}}
-	gameStore.Unlock()
+	_, err = appDB.Exec(
+		`INSERT INTO game_sessions (id, session_id, word, is_wotd, attempts, guesses, results, completed, won, saved, expires_at)
+         VALUES ($1, $2, $3, $4, 0, ARRAY[]::TEXT[], '[]'::jsonb, FALSE, FALSE, FALSE, $5)`,
+		gameID,
+		sessionID,
+		word,
+		isWOTD,
+		time.Now().Add(7*24*time.Hour),
+	)
+	if err != nil {
+		return "", err
+	}
 
-	return token, nil
+	return gameID, nil
 }
 
-func getGameSession(token string) *GameSession {
-	gameStore.RLock()
-	defer gameStore.RUnlock()
-	return gameStore.sessions[token]
+func getGameSession(sessionID, gameID string) *GameSession {
+	var gs GameSession
+	var guesses pq.StringArray
+	var resultsRaw []byte
+	var expiresAt time.Time
+
+	err := appDB.QueryRow(
+		`SELECT word, is_wotd, attempts, COALESCE(guesses, ARRAY[]::TEXT[]), COALESCE(results, '[]'::jsonb), completed, won, saved, expires_at
+         FROM game_sessions WHERE id = $1 AND session_id = $2`,
+		gameID,
+		sessionID,
+	).Scan(&gs.Word, &gs.IsWOTD, &gs.Attempts, &guesses, &resultsRaw, &gs.Completed, &gs.Won, &gs.Saved, &expiresAt)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		log.Printf("Failed to load game session: %v", err)
+		return nil
+	}
+
+	if time.Now().After(expiresAt) {
+		_, _ = appDB.Exec("DELETE FROM game_sessions WHERE id = $1", gameID)
+		return nil
+	}
+
+	gs.Guesses = append([]string(nil), guesses...)
+	if len(resultsRaw) > 0 {
+		_ = json.Unmarshal(resultsRaw, &gs.Results)
+	}
+	return &gs
 }
 
-func setGameSession(token, word string, isWOTD bool) {
-	gameStore.Lock()
-	gameStore.sessions[token] = &GameSession{Word: word, IsWOTD: isWOTD, Attempts: 0, Guesses: []string{}, Results: [][]int{}}
-	gameStore.Unlock()
+func setGameSession(sessionID, gameID, word string, isWOTD bool) {
+	_, _ = appDB.Exec(
+		`UPDATE game_sessions
+         SET word = $1, is_wotd = $2, attempts = 0, guesses = ARRAY[]::TEXT[], results = '[]'::jsonb,
+             completed = FALSE, won = FALSE, saved = FALSE, expires_at = $3, updated_at = NOW()
+         WHERE id = $4 AND session_id = $5`,
+		word,
+		isWOTD,
+		time.Now().Add(7*24*time.Hour),
+		gameID,
+		sessionID,
+	)
+}
+
+func persistGameSession(sessionID, gameID string, gs *GameSession) {
+	resultsRaw, err := json.Marshal(gs.Results)
+	if err != nil {
+		return
+	}
+	_, _ = appDB.Exec(
+		`UPDATE game_sessions
+         SET attempts = $1, guesses = $2, results = $3, completed = $4, won = $5, saved = $6, updated_at = NOW()
+         WHERE id = $7 AND session_id = $8`,
+		gs.Attempts,
+		pq.Array(gs.Guesses),
+		resultsRaw,
+		gs.Completed,
+		gs.Won,
+		gs.Saved,
+		gameID,
+		sessionID,
+	)
 }
 
 func randomWord() (string, error) {
@@ -444,16 +637,16 @@ func randomWord() (string, error) {
 // ==================== PASSWORD ====================
 
 func hashPassword(password string) (string, error) {
-	hash := sha256.Sum256([]byte(password))
-	return hex.EncodeToString(hash[:]), nil
+	hashed, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(hashed), nil
 }
 
 func verifyPassword(password, hash string) bool {
-	hashed, err := hashPassword(password)
-	if err != nil {
-		return false
-	}
-	return hashed == hash
+	hash = strings.TrimSpace(hash)
+	return strings.HasPrefix(hash, "$2") && bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
 // ==================== WORD VALIDATION ====================
@@ -1359,9 +1552,10 @@ const htmlTemplate = `<!DOCTYPE html>
     <!-- Login Modal -->
     <div class="modal-overlay" id="loginModal">
         <div class="modal">
-            <h3>🦊 Welcome to {{.AppName}}</h3>
+            <h3>🦊 Login / Create Account</h3>
             <input type="text" id="usernameInput" placeholder="Enter username..." maxlength="30" autofocus>
-            <button class="modal-btn" onclick="doLogin()">Login</button>
+            <input type="password" id="passwordInput" placeholder="Enter password..." maxlength="72">
+            <button class="modal-btn" onclick="doLogin()">Login / Create</button>
             <button class="modal-btn secondary" onclick="closeLogin()">Cancel</button>
         </div>
     </div>
@@ -1390,10 +1584,29 @@ const htmlTemplate = `<!DOCTYPE html>
         const WORD_LENGTH = {{.WordLength}};
         const MAX_ATTEMPTS = {{.MaxAttempts}};
         const INITIAL_STATE = {{.InitialState}};
-        let revealedWord = '';
+        const BASE_URL = "{{.BaseURL}}";
+        const CSRF_TOKEN = "{{.CSRFToken}}";
         let isWOTD = {{.IsWOTD}};
-        let sessionToken = "{{.SessionToken}}";
         let currentUser = "{{.Username}}";
+
+        function apiPath(path) {
+            if (!path) {
+                return BASE_URL === '/' ? '/' : BASE_URL + '/';
+            }
+
+            if (!path.startsWith('/')) {
+                path = '/' + path;
+            }
+
+            return BASE_URL === '/' ? path : BASE_URL + path;
+        }
+
+        function jsonHeaders() {
+            return {
+                'Content-Type': 'application/json',
+                'X-CSRF-Token': CSRF_TOKEN
+            };
+        }
 
         let grid = [];
         let currentRow = 0;
@@ -1443,7 +1656,6 @@ const htmlTemplate = `<!DOCTYPE html>
                 currentCol = 0;
                 currentGuess = '';
                 gameOver = true;
-                if (!won && INITIAL_STATE.word) revealedWord = INITIAL_STATE.word;
             } else {
                 currentRow = Math.min(attempts, MAX_ATTEMPTS - 1);
                 currentCol = 0;
@@ -1505,12 +1717,27 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         // ==================== INPUT HANDLING ====================
+        function isTextEntryActive() {
+            const active = document.activeElement;
+            if (!active) return false;
+
+            return active.tagName === 'INPUT'
+                || active.tagName === 'TEXTAREA'
+                || active.isContentEditable;
+        }
+
+        function isLoginOpen() {
+            return document.getElementById('loginModal').classList.contains('show');
+        }
+
         document.addEventListener('keydown', (e) => {
-            if (gameOver) return;
+            if (gameOver || isLoginOpen() || isTextEntryActive()) return;
 
             if (e.key === 'Enter') {
+                e.preventDefault();
                 handleKey('Enter');
             } else if (e.key === 'Backspace') {
+                e.preventDefault();
                 handleKey('⌫');
             } else if (/^[a-zA-Z]$/.test(e.key)) {
                 handleKey(e.key.toLowerCase());
@@ -1518,7 +1745,7 @@ const htmlTemplate = `<!DOCTYPE html>
         });
 
         function handleKey(key) {
-            if (gameOver) return;
+            if (gameOver || isLoginOpen()) return;
 
             if (key === 'Enter') {
                 submitGuess();
@@ -1577,7 +1804,6 @@ const htmlTemplate = `<!DOCTYPE html>
             }
 
             const result = guessResp.result;
-            revealedWord = guessResp.word || '';
 
             // Animate tiles
             for (let i = 0; i < WORD_LENGTH; i++) {
@@ -1649,8 +1875,7 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         function loseGame() {
-            const reveal = revealedWord ? revealedWord.toUpperCase() : 'UNKNOWN';
-            showToast('😔 The word was "' + reveal + '"');
+            showToast('😔 Better luck next round!');
             setTimeout(() => showTrophy(false), 1500);
             saveGame(currentGuess, false);
         }
@@ -1661,7 +1886,7 @@ const htmlTemplate = `<!DOCTYPE html>
 
             document.getElementById('trophySubtitle').textContent = won
                 ? ('You guessed it in ' + (currentRow + 1) + ' ' + (currentRow === 0 ? 'try' : 'tries') + '!')
-                : ('The word was "' + (revealedWord ? revealedWord.toUpperCase() : 'UNKNOWN') + '"');
+                : ('Round complete. Start a new challenge!');
 
             // Build trophy grid
             const trophyGrid = document.getElementById('trophyGrid');
@@ -1710,7 +1935,6 @@ const htmlTemplate = `<!DOCTYPE html>
             currentCol = 0;
             currentGuess = '';
             gameOver = false;
-            revealedWord = '';
             keyStates = {};
 
             buildGrid();
@@ -1720,7 +1944,10 @@ const htmlTemplate = `<!DOCTYPE html>
 
         async function startPracticeRound() {
             try {
-                const resp = await fetch('/api/practice-word');
+                const resp = await fetch(apiPath('/api/practice-word'), {
+                    method: 'POST',
+                    headers: {'X-CSRF-Token': CSRF_TOKEN}
+                });
                 if (!resp.ok) {
                     showToast('Could not start practice round');
                     return;
@@ -1743,9 +1970,9 @@ const htmlTemplate = `<!DOCTYPE html>
 
         async function submitGuessToServer(guess) {
             try {
-                const resp = await fetch('/api/guess', {
+                const resp = await fetch(apiPath('/api/guess'), {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
+                    headers: jsonHeaders(),
                     body: JSON.stringify({guess: guess})
                 });
 
@@ -1758,8 +1985,7 @@ const htmlTemplate = `<!DOCTYPE html>
                     ok: true,
                     valid: !!data.valid,
                     won: !!data.won,
-                    result: data.result || [],
-                    word: data.word || ''
+                    result: data.result || []
                 };
             } catch (e) {
                 return {ok: false};
@@ -1820,26 +2046,26 @@ const htmlTemplate = `<!DOCTYPE html>
 
         async function doLogin() {
             const username = document.getElementById('usernameInput').value.trim();
-            if (!username) {
-                showToast('Please enter a username');
+            const password = document.getElementById('passwordInput').value;
+            if (!username || !password) {
+                showToast('Please enter username and password to login/create');
                 return;
             }
 
             try {
-                const resp = await fetch('/api/login', {
+                const resp = await fetch(apiPath('/api/login'), {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({username})
+                    headers: jsonHeaders(),
+                    body: JSON.stringify({username, password})
                 });
                 const data = await resp.json();
                 if (data.token) {
-                    sessionToken = data.token;
                     currentUser = data.username;
                     closeLogin();
                     showToast('Welcome, ' + data.username + '! 🦊');
                     updateGameType();
                 } else {
-                    showToast(data.error || 'Login failed');
+                    showToast(data.error || 'Login/Create failed');
                 }
             } catch (e) {
                 showToast('Connection error');
@@ -1855,7 +2081,7 @@ const htmlTemplate = `<!DOCTYPE html>
             list.innerHTML = '<p style="text-align:center;color:var(--fox-subtle);padding:20px;">Loading...</p>';
 
             try {
-                const resp = await fetch('/api/history');
+                const resp = await fetch(apiPath('/api/history'));
                 const data = await resp.json();
 
                 if (data.error) {
@@ -1876,11 +2102,9 @@ const htmlTemplate = `<!DOCTYPE html>
                     let guessesHTML = '';
                     if (g.guesses) {
                         g.guesses.forEach(guess => {
-                            const result = evaluateGuess(guess, g.word);
                             guessesHTML += '<div class="history-guess">';
-                            guess.split('').forEach((letter, i) => {
-                                const color = result[i] === 2 ? 'var(--fox-green)' :
-                                              result[i] === 1 ? 'var(--fox-yellow)' : 'var(--fox-gray)';
+                            guess.split('').forEach((letter) => {
+                                const color = 'var(--fox-gray)';
                                 guessesHTML += '<div class="history-tile" style="background:' + color + '">' + letter + '</div>';
                             });
                             guessesHTML += '</div>';
@@ -1910,33 +2134,6 @@ const htmlTemplate = `<!DOCTYPE html>
             }
         }
 
-        function evaluateGuess(guess, word) {
-            const result = new Array(guess.length).fill(0);
-            const wordChars = word.split('');
-            const guessChars = guess.split('');
-
-            for (let i = 0; i < guessChars.length; i++) {
-                if (guessChars[i] === wordChars[i]) {
-                    result[i] = 2;
-                    wordChars[i] = null;
-                    guessChars[i] = null;
-                }
-            }
-
-            for (let i = 0; i < guessChars.length; i++) {
-                if (guessChars[i] === null) {
-                    continue;
-                }
-                const idx = wordChars.indexOf(guessChars[i]);
-                if (idx !== -1) {
-                    result[i] = 1;
-                    wordChars[idx] = null;
-                }
-            }
-
-            return result;
-        }
-
         // ==================== GAME TYPE UPDATE ====================
         function updateGameType() {
             const badge = document.getElementById('gameTypeBadge');
@@ -1953,15 +2150,11 @@ const htmlTemplate = `<!DOCTYPE html>
 
         // ==================== SAVE GAME ====================
         async function saveGame(guess, won) {
-            if (!sessionToken) return;
             if (!isWOTD) return;
             try {
-                await fetch('/api/save', {
+                await fetch(apiPath('/api/save'), {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'X-Session-Token': sessionToken
-                    },
+                    headers: jsonHeaders(),
                     body: JSON.stringify({
                         guess: guess,
                         won: won,
@@ -1975,7 +2168,18 @@ const htmlTemplate = `<!DOCTYPE html>
 
         // ==================== ENTER KEY FOR LOGIN ====================
         document.getElementById('usernameInput').addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') doLogin();
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                doLogin();
+            }
+        });
+        document.getElementById('passwordInput').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                doLogin();
+            }
         });
 
         // ==================== START ====================
@@ -1987,6 +2191,161 @@ const htmlTemplate = `<!DOCTYPE html>
 // ==================== SERVER ====================
 
 var appTemplate *template.Template
+var appCfg *Config
+var appDB *Database
+
+func isTrustedProxyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, parseErr := netip.ParseAddr(strings.TrimSpace(host))
+	if parseErr != nil {
+		return false
+	}
+
+	return addr.IsLoopback() || addr.IsPrivate()
+}
+
+func requestHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+
+	if isTrustedProxyRequest(r) {
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			if idx := strings.Index(xfh, ","); idx >= 0 {
+				xfh = strings.TrimSpace(xfh[:idx])
+			}
+			return xfh
+		}
+	}
+
+	return strings.TrimSpace(r.Host)
+}
+
+func csrfTokenForSession(sessionID string) string {
+	mac := hmac.New(sha256.New, []byte(appCfg.App.SecretKey))
+	mac.Write([]byte("csrf:" + sessionID))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func setCSRFCookie(w http.ResponseWriter, r *http.Request, sessionID string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "foxle_csrf",
+		Value:    csrfTokenForSession(sessionID),
+		Path:     appCfg.App.BaseURL,
+		MaxAge:   maxAge,
+		HttpOnly: false,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func isSameOriginRequest(r *http.Request) bool {
+	host := requestHost(r)
+	if host == "" {
+		return false
+	}
+
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		return strings.EqualFold(u.Host, host)
+	}
+
+	referer := strings.TrimSpace(r.Header.Get("Referer"))
+	if referer != "" {
+		u, err := url.Parse(referer)
+		if err != nil {
+			return false
+		}
+		return strings.EqualFold(u.Host, host)
+	}
+
+	return false
+}
+
+func validateCSRF(r *http.Request, sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	if !isSameOriginRequest(r) {
+		return false
+	}
+	csrfHeader := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+	csrfCookie, err := r.Cookie("foxle_csrf")
+	if err != nil {
+		return false
+	}
+	expected := csrfTokenForSession(sessionID)
+	if subtle.ConstantTimeCompare([]byte(csrfHeader), []byte(expected)) != 1 {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(csrfCookie.Value)), []byte(expected)) != 1 {
+		return false
+	}
+
+	return true
+}
+
+func cleanupExpiredData(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, _ = appDB.Exec("DELETE FROM game_sessions WHERE expires_at < NOW()")
+			_, _ = appDB.Exec("DELETE FROM user_sessions WHERE expires_at < NOW()")
+		}
+	}
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r != nil && r.TLS != nil {
+		return true
+	}
+
+	if r == nil {
+		return false
+	}
+
+	if !isTrustedProxyRequest(r) {
+		return false
+	}
+
+	proto := strings.TrimSpace(strings.ToLower(r.Header.Get("X-Forwarded-Proto")))
+	if proto == "" {
+		return false
+	}
+	if idx := strings.Index(proto, ","); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+
+	return proto == "https"
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, name, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     appCfg.App.BaseURL,
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
 
 func parseTemplate() error {
 	tmpl, err := template.New("game").Parse(htmlTemplate)
@@ -2003,6 +2362,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
+	appCfg = cfg
 	log.Printf("Starting %s on port %s...", cfg.App.Name, cfg.App.Port)
 
 	// Load word list
@@ -2016,67 +2376,123 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to init database: %v", err)
 	}
-	defer db.Close()
 
 	if err := db.InitSchema("schema.sql"); err != nil {
 		log.Fatalf("Failed to init schema: %v", err)
 	}
+	appDB = db
+	defer appDB.Close()
 	log.Println("Database initialized")
 
 	// Parse template
 	if err := parseTemplate(); err != nil {
 		log.Fatalf("Failed to parse template: %v", err)
 	}
+	baseURL := normalizeBaseURL(cfg.App.BaseURL)
+	mux := http.NewServeMux()
 
 	// Serve static files
-	http.Handle("/static/", http.FileServer(http.Dir("static")))
+	staticPrefix := withBase(baseURL, "/static/")
+	mux.Handle(staticPrefix, http.StripPrefix(staticPrefix, http.FileServer(http.Dir("static"))))
 
 	// Routes
-	http.HandleFunc("/", serveHome)
-	http.HandleFunc("/api/login", handleLogin)
-	http.HandleFunc("/api/save", handleSave)
-	http.HandleFunc("/api/history", handleHistory)
-	http.HandleFunc("/api/word", handleWord)
-	http.HandleFunc("/api/validate", handleValidate)
-	http.HandleFunc("/api/practice-word", handlePracticeWord)
-	http.HandleFunc("/api/guess", handleGuess)
+	homePath := withBase(baseURL, "/")
+	if baseURL == "/" {
+		mux.HandleFunc(homePath, serveHome)
+	} else {
+		mux.HandleFunc(baseURL, serveHome)
+		mux.HandleFunc(homePath, serveHome)
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, homePath, http.StatusTemporaryRedirect)
+				return
+			}
+			http.NotFound(w, r)
+		})
+	}
+
+	mux.HandleFunc(withBase(baseURL, "/api/login"), handleLogin)
+	mux.HandleFunc(withBase(baseURL, "/api/save"), handleSave)
+	mux.HandleFunc(withBase(baseURL, "/api/history"), handleHistory)
+	mux.HandleFunc(withBase(baseURL, "/api/word"), handleWord)
+	mux.HandleFunc(withBase(baseURL, "/api/validate"), handleValidate)
+	mux.HandleFunc(withBase(baseURL, "/api/practice-word"), handlePracticeWord)
+	mux.HandleFunc(withBase(baseURL, "/api/guess"), handleGuess)
 
 	// Start server
 	addr := ":" + cfg.App.Port
-	log.Printf("🦊 %s is running at http://localhost%s", cfg.App.Name, addr)
-	if err := http.ListenAndServe(addr, nil); err != nil {
+	if baseURL == "/" {
+		log.Printf("🦊 %s is running at http://localhost%s", cfg.App.Name, addr)
+	} else {
+		log.Printf("🦊 %s is running at http://localhost%s%s/", cfg.App.Name, addr, baseURL)
+	}
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	cleanupCtx, cancelCleanup := context.WithCancel(context.Background())
+	defer cancelCleanup()
+	go cleanupExpiredData(cleanupCtx)
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		cancelCleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			log.Printf("Graceful shutdown error: %v", err)
+		}
+		close(shutdownDone)
+	}()
+
+	err = server.ListenAndServe()
+	if err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Server failed: %v", err)
 	}
+	<-shutdownDone
 }
 
 // ==================== HTTP HANDLERS ====================
 
 func serveHome(w http.ResponseWriter, r *http.Request) {
-	cfg, _ := loadConfig("config.ini")
-	db, _ := NewDatabase(cfg)
-	defer db.Close()
+	cfg := appCfg
+	db := appDB
 
 	sessionToken := ""
 	if cookie, err := r.Cookie("foxle_session"); err == nil {
 		sessionToken = cookie.Value
 	}
+	sessionInfo, sessionID := loadSessionByToken(sessionToken)
 	newGuestSession := false
-	sessionInfo := validateSession(sessionToken)
 	if sessionInfo == nil {
-		sessionToken, _ = createGuestSession()
-		sessionInfo = validateSession(sessionToken)
+		token, err := createGuestSession()
+		if err != nil {
+			http.Error(w, "Failed to create session", http.StatusInternalServerError)
+			return
+		}
+		sessionToken = token
+		sessionInfo, sessionID = loadSessionByToken(sessionToken)
+		if sessionInfo == nil {
+			http.Error(w, "Failed to load session", http.StatusInternalServerError)
+			return
+		}
 		newGuestSession = true
 	}
 
 	if sessionInfo != nil && sessionInfo.IsGuest {
-		http.SetCookie(w, &http.Cookie{
-			Name:     "foxle_session",
-			Value:    sessionToken,
-			Path:     "/",
-			MaxAge:   7 * 24 * 3600,
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-		})
+		setSessionCookie(w, r, "foxle_session", sessionToken, 7*24*3600)
+		setCSRFCookie(w, r, sessionID, 7*24*3600)
+	} else {
+		setSessionCookie(w, r, "foxle_session", sessionToken, 365*24*3600)
+		setCSRFCookie(w, r, sessionID, 365*24*3600)
 	}
 
 	wotd, _ := db.GetWOTD()
@@ -2094,7 +2510,7 @@ func serveHome(w http.ResponseWriter, r *http.Request) {
 			gameToken = cookie.Value
 		}
 	}
-	gameState := getGameSession(gameToken)
+	gameState := getGameSession(sessionID, gameToken)
 	if gameState == nil {
 		word := wotd
 		mode := isWOTD
@@ -2103,18 +2519,11 @@ func serveHome(w http.ResponseWriter, r *http.Request) {
 				word = rw
 			}
 		}
-		gameToken, _ = createGameSession(word, mode)
-		gameState = getGameSession(gameToken)
+		gameToken, _ = createGameSession(sessionID, word, mode)
+		gameState = getGameSession(sessionID, gameToken)
 	}
 
-	http.SetCookie(w, &http.Cookie{
-		Name:     "foxle_game",
-		Value:    gameToken,
-		Path:     "/",
-		MaxAge:   7 * 24 * 3600,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
+	setSessionCookie(w, r, "foxle_game", gameToken, 7*24*3600)
 
 	// Get stats
 	var stats *UserStats
@@ -2133,7 +2542,6 @@ func serveHome(w http.ResponseWriter, r *http.Request) {
 		"results":   [][]int{},
 		"completed": false,
 		"won":       false,
-		"word":      "",
 	}
 	if gameState != nil {
 		initialState["attempts"] = gameState.Attempts
@@ -2141,34 +2549,36 @@ func serveHome(w http.ResponseWriter, r *http.Request) {
 		initialState["results"] = gameState.Results
 		initialState["completed"] = gameState.Completed
 		initialState["won"] = gameState.Won
-		if gameState.Completed {
-			initialState["word"] = gameState.Word
-		}
 	}
 	initialJSON, _ := json.Marshal(initialState)
 
 	data := struct {
 		AppName      string
+		BaseURL      string
+		CSRFToken    string
 		WordLength   int
 		MaxAttempts  int
 		IsWOTD       bool
 		InitialState template.JS
-		SessionToken string
 		Username     string
 		Stats        UserStats
 	}{
 		AppName:      cfg.App.Name,
+		BaseURL:      cfg.App.BaseURL,
+		CSRFToken:    csrfTokenForSession(sessionID),
 		WordLength:   cfg.Game.WordLength,
 		MaxAttempts:  cfg.Game.MaxAttempts,
 		IsWOTD:       gameState != nil && gameState.IsWOTD,
 		InitialState: template.JS(initialJSON),
-		SessionToken: sessionToken,
 		Username:     username,
 		Stats:        *stats,
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	appTemplate.Execute(w, data)
+	if err := appTemplate.Execute(w, data); err != nil {
+		http.Error(w, "Failed to render page", http.StatusInternalServerError)
+		return
+	}
 }
 
 func handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -2177,8 +2587,19 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	currentToken := ""
+	if cookie, err := r.Cookie("foxle_session"); err == nil {
+		currentToken = cookie.Value
+	}
+	_, currentSessionID := loadSessionByToken(currentToken)
+	if currentSessionID == "" || !validateCSRF(r, currentSessionID) {
+		jsonResp(w, map[string]string{"error": "CSRF validation failed"}, http.StatusForbidden)
+		return
+	}
+
 	var req struct {
 		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonResp(w, map[string]string{"error": "Invalid request"}, http.StatusBadRequest)
@@ -2186,16 +2607,22 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req.Username = strings.TrimSpace(req.Username)
-	if req.Username == "" {
-		jsonResp(w, map[string]string{"error": "Username required"}, http.StatusBadRequest)
+	if req.Username == "" || strings.TrimSpace(req.Password) == "" {
+		jsonResp(w, map[string]string{"error": "Username and password required"}, http.StatusBadRequest)
+		return
+	}
+	if len(req.Password) > 72 {
+		jsonResp(w, map[string]string{"error": "Password too long"}, http.StatusBadRequest)
 		return
 	}
 
-	cfg, _ := loadConfig("config.ini")
-	db, _ := NewDatabase(cfg)
-	defer db.Close()
+	db := appDB
 
-	userID, err := db.GetOrCreateUser(req.Username)
+	userID, err := db.AuthenticateOrCreateUser(req.Username, req.Password)
+	if errors.Is(err, errInvalidCredentials) {
+		jsonResp(w, map[string]string{"error": "Invalid username or password"}, http.StatusUnauthorized)
+		return
+	}
 	if err != nil {
 		jsonResp(w, map[string]string{"error": "Database error"}, http.StatusInternalServerError)
 		return
@@ -2207,14 +2634,10 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.SetCookie(w, &http.Cookie{
-		Name:     "foxle_session",
-		Value:    token,
-		Path:     "/",
-		MaxAge:   365 * 24 * 3600,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
+	setSessionCookie(w, r, "foxle_session", token, 365*24*3600)
+	if sid, ok := parseAuthToken(token); ok {
+		setCSRFCookie(w, r, sid, 365*24*3600)
+	}
 
 	jsonResp(w, map[string]string{
 		"token":    token,
@@ -2233,9 +2656,13 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 		token = cookie.Value
 	}
 
-	info := validateSession(token)
+	info, sessionID := loadSessionByToken(token)
 	if info == nil {
 		jsonResp(w, map[string]string{"error": "Unauthorized"}, http.StatusUnauthorized)
+		return
+	}
+	if !validateCSRF(r, sessionID) {
+		jsonResp(w, map[string]string{"error": "CSRF validation failed"}, http.StatusForbidden)
 		return
 	}
 
@@ -2249,15 +2676,13 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg, _ := loadConfig("config.ini")
-	db, _ := NewDatabase(cfg)
-	defer db.Close()
+	db := appDB
 
 	gameToken := ""
 	if cookie, err := r.Cookie("foxle_game"); err == nil {
 		gameToken = cookie.Value
 	}
-	gs := getGameSession(gameToken)
+	gs := getGameSession(sessionID, gameToken)
 	if gs == nil {
 		jsonResp(w, map[string]string{"error": "Game session missing"}, http.StatusBadRequest)
 		return
@@ -2269,28 +2694,19 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 
 	if info.IsGuest {
 		if gs.IsWOTD {
-			sessionStore.Lock()
-			current := sessionStore.sessions[token]
-			if current != nil {
-				entry := GuestHistoryEntry{
-					Word:     gs.Word,
-					Attempts: req.Attempts,
-					Won:      req.Won,
-					Guesses:  append([]string(nil), gs.Guesses...),
-					PlayedAt: time.Now().Format(time.RFC3339),
-				}
-				current.GuestHistory = append([]GuestHistoryEntry{entry}, current.GuestHistory...)
-				if len(current.GuestHistory) > 50 {
-					current.GuestHistory = current.GuestHistory[:50]
-				}
+			entry := GuestHistoryEntry{
+				Attempts: gs.Attempts,
+				Won:      gs.Won,
+				Guesses:  append([]string(nil), gs.Guesses...),
+				PlayedAt: time.Now().Format(time.RFC3339),
 			}
-			sessionStore.Unlock()
-
-			gameStore.Lock()
-			if gameStore.sessions[gameToken] != nil {
-				gameStore.sessions[gameToken].Saved = true
+			history := append([]GuestHistoryEntry{entry}, info.GuestHistory...)
+			if len(history) > 50 {
+				history = history[:50]
 			}
-			gameStore.Unlock()
+			updateGuestHistory(sessionID, history)
+			gs.Saved = true
+			persistGameSession(sessionID, gameToken, gs)
 		}
 
 		jsonResp(w, map[string]string{"status": "saved"}, http.StatusOK)
@@ -2302,18 +2718,15 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 		gameType = "wotd"
 	}
 
-	err := db.RecordGame(info.UserID, gs.Word, req.Attempts, req.Won, []string{req.Guess}, gameType)
+	err := db.RecordGame(info.UserID, gs.Word, gs.Attempts, gs.Won, gs.Guesses, gameType)
 	if err != nil {
 		log.Printf("Failed to save game: %v", err)
 		jsonResp(w, map[string]string{"error": "Failed to save"}, http.StatusInternalServerError)
 		return
 	}
 
-	gameStore.Lock()
-	if gameStore.sessions[gameToken] != nil {
-		gameStore.sessions[gameToken].Saved = true
-	}
-	gameStore.Unlock()
+	gs.Saved = true
+	persistGameSession(sessionID, gameToken, gs)
 
 	jsonResp(w, map[string]string{"status": "saved"}, http.StatusOK)
 }
@@ -2329,26 +2742,19 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 		token = cookie.Value
 	}
 
-	info := validateSession(token)
+	info, _ := loadSessionByToken(token)
 	if info == nil {
 		jsonResp(w, map[string]string{"error": "Please log in"}, http.StatusUnauthorized)
 		return
 	}
 
 	if info.IsGuest {
-		games := make([]GuestHistoryEntry, 0)
-		sessionStore.RLock()
-		if current := sessionStore.sessions[token]; current != nil {
-			games = append(games, current.GuestHistory...)
-		}
-		sessionStore.RUnlock()
+		games := append([]GuestHistoryEntry(nil), info.GuestHistory...)
 		jsonResp(w, map[string]interface{}{"games": games}, http.StatusOK)
 		return
 	}
 
-	cfg, _ := loadConfig("config.ini")
-	db, _ := NewDatabase(cfg)
-	defer db.Close()
+	db := appDB
 
 	games, err := db.GetHistory(info.UserID, 20)
 	if err != nil {
@@ -2357,7 +2763,6 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type GameResp struct {
-		Word     string   `json:"word"`
 		Attempts int      `json:"attempts"`
 		Won      bool     `json:"won"`
 		Guesses  []string `json:"guesses"`
@@ -2367,7 +2772,6 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 	resp := make([]GameResp, 0)
 	for _, g := range games {
 		resp = append(resp, GameResp{
-			Word:     g.Word,
 			Attempts: g.Attempts,
 			Won:      g.Won,
 			Guesses:  g.Guesses,
@@ -2403,8 +2807,22 @@ func handleValidate(w http.ResponseWriter, r *http.Request) {
 }
 
 func handlePracticeWord(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	token := r.Header.Get("X-Session-Token")
+	if cookie, err := r.Cookie("foxle_session"); err == nil {
+		token = cookie.Value
+	}
+	_, sessionID := loadSessionByToken(token)
+	if sessionID == "" {
+		jsonResp(w, map[string]string{"error": "Unauthorized"}, http.StatusUnauthorized)
+		return
+	}
+	if !validateCSRF(r, sessionID) {
+		jsonResp(w, map[string]string{"error": "CSRF validation failed"}, http.StatusForbidden)
 		return
 	}
 
@@ -2420,17 +2838,10 @@ func handlePracticeWord(w http.ResponseWriter, r *http.Request) {
 		gameToken = cookie.Value
 	}
 	if gameToken == "" {
-		gameToken, _ = createGameSession(word, false)
-		http.SetCookie(w, &http.Cookie{
-			Name:     "foxle_game",
-			Value:    gameToken,
-			Path:     "/",
-			MaxAge:   7 * 24 * 3600,
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-		})
+		gameToken, _ = createGameSession(sessionID, word, false)
+		setSessionCookie(w, r, "foxle_game", gameToken, 7*24*3600)
 	} else {
-		setGameSession(gameToken, word, false)
+		setGameSession(sessionID, gameToken, word, false)
 	}
 
 	jsonResp(w, map[string]interface{}{"ok": true, "wotd": false}, http.StatusOK)
@@ -2456,53 +2867,52 @@ func handleGuess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	token := r.Header.Get("X-Session-Token")
+	if cookie, err := r.Cookie("foxle_session"); err == nil {
+		token = cookie.Value
+	}
+	_, sessionID := loadSessionByToken(token)
+	if sessionID == "" {
+		jsonResp(w, map[string]string{"error": "Unauthorized"}, http.StatusUnauthorized)
+		return
+	}
+	if !validateCSRF(r, sessionID) {
+		jsonResp(w, map[string]string{"error": "CSRF validation failed"}, http.StatusForbidden)
+		return
+	}
+
 	gameToken := ""
 	if cookie, err := r.Cookie("foxle_game"); err == nil {
 		gameToken = cookie.Value
 	}
-	gs := getGameSession(gameToken)
+	gs := getGameSession(sessionID, gameToken)
 	if gs == nil {
 		jsonResp(w, map[string]string{"error": "Game session missing"}, http.StatusBadRequest)
 		return
 	}
-
-	gameStore.Lock()
-	active := gameStore.sessions[gameToken]
-	if active == nil {
-		gameStore.Unlock()
-		jsonResp(w, map[string]string{"error": "Game session missing"}, http.StatusBadRequest)
-		return
-	}
-	if active.Completed {
-		gameStore.Unlock()
+	if gs.Completed {
 		jsonResp(w, map[string]interface{}{"valid": false, "completed": true}, http.StatusOK)
 		return
 	}
-	active.Attempts++
-	attempts := active.Attempts
-	word := active.Word
-	active.Guesses = append(active.Guesses, guess)
-	gameStore.Unlock()
+
+	gs.Attempts++
+	attempts := gs.Attempts
+	word := gs.Word
+	gs.Guesses = append(gs.Guesses, guess)
 
 	result := evaluateGuessGo(guess, word)
 	won := strings.EqualFold(guess, word)
 
-	maxAttempts := 6
-	if cfg, err := loadConfig("config.ini"); err == nil && cfg.Game.MaxAttempts > 0 {
-		maxAttempts = cfg.Game.MaxAttempts
-	}
+	maxAttempts := appCfg.Game.MaxAttempts
 	shouldReveal := won || attempts >= maxAttempts
 
-	gameStore.Lock()
-	if gameStore.sessions[gameToken] != nil {
-		gameStore.sessions[gameToken].Results = append(gameStore.sessions[gameToken].Results, result)
-		gameStore.sessions[gameToken].Completed = shouldReveal
-		gameStore.sessions[gameToken].Won = won
-		if shouldReveal {
-			gameStore.sessions[gameToken].Saved = false
-		}
+	gs.Results = append(gs.Results, result)
+	gs.Completed = shouldReveal
+	gs.Won = won
+	if shouldReveal {
+		gs.Saved = false
 	}
-	gameStore.Unlock()
+	persistGameSession(sessionID, gameToken, gs)
 
 	resp := map[string]interface{}{
 		"valid":     true,
@@ -2510,18 +2920,16 @@ func handleGuess(w http.ResponseWriter, r *http.Request) {
 		"result":    result,
 		"completed": shouldReveal,
 	}
-	if shouldReveal {
-		resp["word"] = word
-	}
 
 	jsonResp(w, resp, http.StatusOK)
 }
 
 func jsonResp(w http.ResponseWriter, data interface{}, status int) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(data)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		log.Printf("Failed to encode JSON response: %v", err)
+	}
 }
 
 // ==================== EVALUATE GUESS (JS equivalent in Go for reference) ====================
