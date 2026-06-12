@@ -289,6 +289,7 @@ func (d *Database) AuthenticateOrCreateUser(username, password string) (int, err
 	}
 
 	if verifyPassword(password, hash) {
+		_, _ = d.Exec("INSERT INTO user_stats (user_id) VALUES ($1) ON CONFLICT DO NOTHING", id)
 		return id, nil
 	}
 
@@ -323,12 +324,17 @@ func (d *Database) RecordGame(userID int, word string, attempts int, won bool, g
 	}
 
 	if gameType == "wotd" {
+		_, err = d.Exec("INSERT INTO user_stats (user_id) VALUES ($1) ON CONFLICT DO NOTHING", userID)
+		if err != nil {
+			return err
+		}
+
 		_, err = d.Exec(
 			`UPDATE user_stats SET 
 				games_played = games_played + 1,
-				games_won = games_won + CASE WHEN $4 THEN 1 ELSE 0 END,
-				current_streak = CASE WHEN $4 THEN current_streak + 1 ELSE 0 END,
-				max_streak = GREATEST(max_streak, CASE WHEN $4 THEN current_streak + 1 ELSE 0 END),
+                games_won = games_won + CASE WHEN $2 THEN 1 ELSE 0 END,
+                current_streak = CASE WHEN $2 THEN current_streak + 1 ELSE 0 END,
+                max_streak = GREATEST(max_streak, CASE WHEN $2 THEN current_streak + 1 ELSE 0 END),
 				last_played = NOW()
 			WHERE user_id = $1`,
 			userID, won,
@@ -397,15 +403,27 @@ func (d *Database) GetHistory(userID int, limit int) ([]GameResult, error) {
 	for rows.Next() {
 		var g GameResult
 		var guesses pq.StringArray
-		err := rows.Scan(&g.Word, &g.Attempts, &g.Won, &guesses, &g.Stats.LastPlayed, &g.IsWOTD)
+		var gameType string
+		err := rows.Scan(&g.Word, &g.Attempts, &g.Won, &guesses, &g.Stats.LastPlayed, &gameType)
 		if err != nil {
 			continue
 		}
 		g.Guesses = append([]string(nil), guesses...)
-		g.IsWOTD = false // simplified
+		g.IsWOTD = strings.EqualFold(strings.TrimSpace(gameType), "wotd")
 		results = append(results, g)
 	}
 	return results, rows.Err()
+}
+
+func guestStatsFromHistory(history []GuestHistoryEntry) UserStats {
+	stats := UserStats{}
+	stats.GamesPlayed = len(history)
+	for _, game := range history {
+		if game.Won {
+			stats.GamesWon++
+		}
+	}
+	return stats
 }
 
 // ==================== SESSION MANAGEMENT ====================
@@ -486,6 +504,15 @@ func loadSessionByToken(token string) (*SessionInfo, string) {
 		return nil, ""
 	}
 
+	return loadSessionByID(sessionID)
+}
+
+func loadSessionByID(sessionID string) (*SessionInfo, string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, ""
+	}
+
 	var info SessionInfo
 	var userID sql.NullInt64
 	var guestHistoryRaw []byte
@@ -520,6 +547,141 @@ func loadSessionByToken(token string) (*SessionInfo, string) {
 func validateSession(token string) *SessionInfo {
 	info, _ := loadSessionByToken(token)
 	return info
+}
+
+var verboseAuthLogging = false
+
+func redactToken(raw string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return "<empty>"
+	}
+	if len(t) <= 10 {
+		return t
+	}
+	return t[:6] + "..." + t[len(t)-4:]
+}
+
+func redactHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return "<empty>"
+	}
+	if len(h) > 120 {
+		return h[:120] + "..."
+	}
+	return h
+}
+
+func authLogf(format string, args ...interface{}) {
+	if !verboseAuthLogging {
+		return
+	}
+	log.Printf("[AUTHDBG] "+format, args...)
+}
+
+func sessionTokenCandidates(r *http.Request) []string {
+	if r == nil {
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	add := func(raw string, out []string) []string {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			return out
+		}
+		if _, ok := seen[t]; ok {
+			return out
+		}
+		seen[t] = struct{}{}
+		return append(out, t)
+	}
+
+	candidates := make([]string, 0, 4)
+	candidates = add(r.Header.Get("X-Session-Token"), candidates)
+	for _, c := range r.Cookies() {
+		if c.Name == "foxle_session" {
+			candidates = add(c.Value, candidates)
+		}
+	}
+
+	redacted := make([]string, 0, len(candidates))
+	for _, t := range candidates {
+		redacted = append(redacted, redactToken(t))
+	}
+	authLogf("sessionTokenCandidates path=%s method=%s candidates=%v", r.URL.Path, r.Method, redacted)
+
+	return candidates
+}
+
+func resolveSessionFromRequest(r *http.Request) (*SessionInfo, string, string) {
+	csrfHeader := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+	authLogf("resolveSessionFromRequest path=%s method=%s csrfHeader=%s", r.URL.Path, r.Method, redactToken(csrfHeader))
+	if csrfHeader != "" {
+		for _, token := range sessionTokenCandidates(r) {
+			info, sessionID := loadSessionByToken(token)
+			if sessionID == "" {
+				authLogf("resolveSessionFromRequest candidate invalid token=%s", redactToken(token))
+				continue
+			}
+			expected := csrfTokenForSession(sessionID)
+			if subtle.ConstantTimeCompare([]byte(csrfHeader), []byte(expected)) == 1 {
+				authLogf("resolveSessionFromRequest selected by csrf token=%s sessionID=%s guest=%v userID=%d", redactToken(token), redactToken(sessionID), info != nil && info.IsGuest, func() int {
+					if info == nil {
+						return 0
+					}
+					return info.UserID
+				}())
+				return info, sessionID, token
+			}
+			authLogf("resolveSessionFromRequest csrf mismatch token=%s sessionID=%s", redactToken(token), redactToken(sessionID))
+		}
+	}
+
+	for _, token := range sessionTokenCandidates(r) {
+		info, sessionID := loadSessionByToken(token)
+		if sessionID != "" {
+			authLogf("resolveSessionFromRequest selected fallback token=%s sessionID=%s guest=%v userID=%d", redactToken(token), redactToken(sessionID), info != nil && info.IsGuest, func() int {
+				if info == nil {
+					return 0
+				}
+				return info.UserID
+			}())
+			return info, sessionID, token
+		}
+		authLogf("resolveSessionFromRequest fallback invalid token=%s", redactToken(token))
+	}
+
+	if csrfHeader != "" {
+		rows, err := appDB.Query(`SELECT id FROM user_sessions WHERE expires_at > NOW()`)
+		if err != nil {
+			authLogf("resolveSessionFromRequest csrf-db-scan query error: %v", err)
+		} else {
+			defer rows.Close()
+			checked := 0
+			for rows.Next() {
+				var sid string
+				if scanErr := rows.Scan(&sid); scanErr != nil {
+					continue
+				}
+				checked++
+				expected := csrfTokenForSession(sid)
+				if subtle.ConstantTimeCompare([]byte(csrfHeader), []byte(expected)) == 1 {
+					info, sessionID := loadSessionByID(sid)
+					if sessionID != "" {
+						authLogf("resolveSessionFromRequest selected by csrf-db-scan sessionID=%s checked=%d", redactToken(sessionID), checked)
+						return info, sessionID, ""
+					}
+				}
+			}
+			authLogf("resolveSessionFromRequest csrf-db-scan no match checked=%d", checked)
+		}
+	}
+
+	authLogf("resolveSessionFromRequest no valid session token")
+
+	return nil, "", ""
 }
 
 func deleteSession(token string) {
@@ -590,6 +752,42 @@ func getGameSession(sessionID, gameID string) *GameSession {
 		_ = json.Unmarshal(resultsRaw, &gs.Results)
 	}
 	return &gs
+}
+
+func latestGameTokenForSession(sessionID string) string {
+	if strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+
+	var gameID string
+	err := appDB.QueryRow(
+		`SELECT id FROM game_sessions
+         WHERE session_id = $1 AND expires_at > NOW()
+         ORDER BY updated_at DESC, expires_at DESC
+         LIMIT 1`,
+		sessionID,
+	).Scan(&gameID)
+	if err != nil {
+		return ""
+	}
+
+	return strings.TrimSpace(gameID)
+}
+
+func resolveGameTokenFromRequest(r *http.Request, sessionID string) string {
+	if r != nil {
+		if cookie, err := r.Cookie("foxle_game"); err == nil {
+			if token := strings.TrimSpace(cookie.Value); token != "" {
+				return token
+			}
+		}
+	}
+
+	token := latestGameTokenForSession(sessionID)
+	if token != "" {
+		authLogf("resolveGameTokenFromRequest using latest game token sessionID=%s token=%s", redactToken(sessionID), redactToken(token))
+	}
+	return token
 }
 
 func setGameSession(sessionID, gameID, word string, isWOTD bool) {
@@ -695,7 +893,7 @@ const htmlTemplate = `<!DOCTYPE html>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
-    <title>{{.AppName}} - Wordle Clone</title>
+    <title>{{.AppName}}</title>
     <style>
         :root {
             --fox-orange: #E8751A;
@@ -731,6 +929,7 @@ const htmlTemplate = `<!DOCTYPE html>
             background: var(--fox-bg);
             color: var(--fox-text);
             min-height: 100vh;
+            min-height: 100dvh;
             display: flex;
             flex-direction: column;
             align-items: center;
@@ -952,8 +1151,9 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         .key {
+            flex: 1 1 0;
             height: var(--key-size);
-            min-width: calc(var(--key-size) * 0.85);
+            min-width: 0;
             padding: 0 6px;
             border: none;
             border-radius: 6px;
@@ -979,7 +1179,7 @@ const htmlTemplate = `<!DOCTYPE html>
         }
 
         .key.wide {
-            min-width: calc(var(--key-size) * 1.6);
+            flex: 1.5 1 0;
             font-size: calc(var(--key-size) * 0.35);
         }
 
@@ -1142,44 +1342,6 @@ const htmlTemplate = `<!DOCTYPE html>
         .trophy-tile.correct { background: var(--fox-green); }
         .trophy-tile.present { background: var(--fox-yellow); }
         .trophy-tile.absent { background: var(--fox-gray); }
-
-        .trophy-answers {
-            margin-top: 12px;
-            padding: 12px;
-            background: rgba(0, 0, 0, 0.2);
-            border-radius: 10px;
-            text-align: left;
-        }
-
-        .trophy-answers h4 {
-            font-size: 12px;
-            color: var(--fox-subtle);
-            margin-bottom: 8px;
-            text-transform: uppercase;
-            letter-spacing: 1px;
-        }
-
-        .trophy-answer {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 4px 0;
-            font-size: 14px;
-            color: var(--fox-subtle);
-        }
-
-        .trophy-answer .word {
-            font-weight: 700;
-            color: var(--fox-text);
-        }
-
-        .trophy-answer .count {
-            background: var(--fox-input);
-            padding: 2px 10px;
-            border-radius: 12px;
-            font-size: 12px;
-            font-weight: 600;
-        }
 
         .trophy-stats {
             display: grid;
@@ -1437,6 +1599,46 @@ const htmlTemplate = `<!DOCTYPE html>
             transform: translateX(-50%) translateY(0);
         }
 
+        /* Orientation Guard */
+        .orientation-lock {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: radial-gradient(circle at 50% 30%, #3a2418 0%, var(--fox-bg) 65%);
+            z-index: 400;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            padding: 24px;
+        }
+
+        .orientation-lock-card {
+            max-width: 320px;
+            border: 1px solid var(--fox-border);
+            background: rgba(44, 24, 16, 0.95);
+            border-radius: 14px;
+            padding: 20px;
+            box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+        }
+
+        .orientation-lock-icon {
+            font-size: 34px;
+            margin-bottom: 10px;
+        }
+
+        .orientation-lock-title {
+            font-size: 18px;
+            font-weight: 800;
+            color: var(--fox-text);
+            margin-bottom: 8px;
+        }
+
+        .orientation-lock-text {
+            color: var(--fox-subtle);
+            font-size: 13px;
+            line-height: 1.4;
+        }
+
         /* Footer */
         .footer {
             width: 100%;
@@ -1455,14 +1657,111 @@ const htmlTemplate = `<!DOCTYPE html>
             .grid {
                 margin-bottom: 32px;
             }
+
+            .key {
+                flex: 0 1 auto;
+                min-width: calc(var(--key-size) * 0.85);
+            }
+
+            .key.wide {
+                flex: 0 1 auto;
+                min-width: calc(var(--key-size) * 1.6);
+            }
+        }
+
+        @media (max-width: 767px) {
+            :root {
+                --tile-size: clamp(36px, 5.6vh, 54px);
+                --key-size: clamp(44px, 6.6vh, 58px);
+            }
+
+            .trophy-overlay {
+                padding: max(5vh, 16px) max(8vw, 16px);
+                overflow-y: auto;
+            }
+
+            .trophy-card {
+                width: 100%;
+                max-width: calc(100vw - max(16vw, 32px));
+                max-height: calc(100dvh - max(10vh, 32px));
+                padding: clamp(18px, 4.8vw, 26px);
+                overflow-y: auto;
+            }
+
+            .trophy-stats {
+                grid-template-columns: repeat(2, 1fr);
+            }
+
+            body {
+                height: 100dvh;
+                overflow-y: hidden;
+            }
+
+            .header {
+                padding: 8px 12px;
+            }
+
+            .status-bar {
+                padding: 4px 12px;
+                gap: 8px;
+            }
+
+            .status-badge {
+                padding: 4px 10px;
+                font-size: 12px;
+            }
+
+            .game-container {
+                flex: 0 0 auto;
+                padding: 6px 10px 4px;
+            }
+
+            .grid {
+                gap: 4px;
+                margin-bottom: 8px;
+            }
+
+            .row {
+                gap: 4px;
+            }
+
+            .keyboard {
+                padding: 0 8px calc(8px + env(safe-area-inset-bottom));
+            }
+
+            .kb-row {
+                gap: 4px;
+                margin-bottom: 4px;
+            }
+
+            .footer {
+                display: none;
+            }
         }
 
         @media (max-height: 600px) {
-            .tile {
-                --tile-size: min(50px, calc((100vw - 40px) / 7));
+            :root {
+                --tile-size: clamp(34px, 5.3vh, 48px);
+                --key-size: clamp(38px, 6.2vh, 52px);
             }
-            .key {
-                --key-size: min(42px, calc((100vw - 40px) / 29));
+
+            .status-bar {
+                padding-top: 4px;
+                padding-bottom: 4px;
+            }
+
+            .grid {
+                margin-bottom: 8px;
+            }
+
+            .footer {
+                display: none;
+            }
+        }
+
+        @media (max-width: 767px) and (orientation: landscape) and (max-height: 520px) {
+            .orientation-lock {
+                display: flex;
             }
         }
 
@@ -1473,6 +1772,14 @@ const htmlTemplate = `<!DOCTYPE html>
     </style>
 </head>
 <body>
+    <div class="orientation-lock" id="orientationLock">
+        <div class="orientation-lock-card">
+            <div class="orientation-lock-icon">📱</div>
+            <div class="orientation-lock-title">Rotate to portrait</div>
+            <div class="orientation-lock-text">This screen needs more vertical room. Turn your phone upright to keep the board and keyboard fully usable.</div>
+        </div>
+    </div>
+
     <!-- Header -->
     <div class="header">
         <div class="logo">
@@ -1506,17 +1813,17 @@ const htmlTemplate = `<!DOCTYPE html>
     <div class="keyboard" id="keyboard"></div>
 
     <!-- Trophy Overlay -->
-    <div class="trophy-overlay" id="trophyOverlay">
+    <div class="trophy-overlay" id="trophyOverlay" onclick="closeTrophyOnBackdrop(event)">
         <div class="trophy-card">
             <span class="trophy-decoration">🦊</span>
             <span class="trophy-decoration">🌟</span>
             <span class="trophy-decoration">🎉</span>
             <span class="trophy-decoration">✨</span>
             <div class="trophy-content">
-                <div class="trophy-icon">🏆</div>
-                <div class="trophy-title">Congratulations!</div>
+                <div class="trophy-icon" id="endGameIcon">🏆</div>
+                <div class="trophy-title" id="endGameTitle">Congratulations!</div>
                 <div class="trophy-subtitle" id="trophySubtitle">You guessed the word!</div>
-                <div class="trophy-stars">
+                <div class="trophy-stars" id="trophyStars">
                     <span class="star">⭐</span>
                     <span class="star">⭐</span>
                     <span class="star">⭐</span>
@@ -1530,17 +1837,8 @@ const htmlTemplate = `<!DOCTYPE html>
                         <div class="trophy-stat-value" id="statWon">0</div>
                         <div class="trophy-stat-label">Won</div>
                     </div>
-                    <div class="trophy-stat">
-                        <div class="trophy-stat-value" id="statStreak">0</div>
-                        <div class="trophy-stat-label">Streak</div>
-                    </div>
-                    <div class="trophy-stat">
-                        <div class="trophy-stat-value" id="statMaxStreak">0</div>
-                        <div class="trophy-stat-label">Max</div>
-                    </div>
                 </div>
                 <div class="trophy-grid" id="trophyGrid"></div>
-                <div class="trophy-answers" id="trophyAnswers"></div>
                 <button class="trophy-close" onclick="closeTrophy()">Continue Playing 🎮</button>
             </div>
         </div>
@@ -1550,7 +1848,7 @@ const htmlTemplate = `<!DOCTYPE html>
     <div class="confetti-container" id="confettiContainer"></div>
 
     <!-- Login Modal -->
-    <div class="modal-overlay" id="loginModal">
+    <div class="modal-overlay" id="loginModal" onclick="closeLoginOnBackdrop(event)">
         <div class="modal">
             <h3>🦊 Login / Create Account</h3>
             <input type="text" id="usernameInput" placeholder="Enter username..." maxlength="30" autofocus>
@@ -1576,7 +1874,7 @@ const htmlTemplate = `<!DOCTYPE html>
 
     <!-- Footer -->
     <div class="footer">
-        <p>🦊 {{.AppName}} — A Wordle Clone</p>
+        <p>🦊 {{.AppName}}</p>
     </div>
 
     <script>
@@ -1588,6 +1886,10 @@ const htmlTemplate = `<!DOCTYPE html>
         const CSRF_TOKEN = "{{.CSRFToken}}";
         let isWOTD = {{.IsWOTD}};
         let currentUser = "{{.Username}}";
+        let playerStats = {
+            gamesPlayed: {{.Stats.GamesPlayed}},
+            gamesWon: {{.Stats.GamesWon}}
+        };
 
         function apiPath(path) {
             if (!path) {
@@ -1613,6 +1915,7 @@ const htmlTemplate = `<!DOCTYPE html>
         let currentCol = 0;
         let currentGuess = '';
         let gameOver = false;
+        let submitInFlight = false;
         let keyStates = {};
 
         // ==================== INITIALIZATION ====================
@@ -1656,6 +1959,7 @@ const htmlTemplate = `<!DOCTYPE html>
                 currentCol = 0;
                 currentGuess = '';
                 gameOver = true;
+                setTimeout(() => showTrophy(won), 0);
             } else {
                 currentRow = Math.min(attempts, MAX_ATTEMPTS - 1);
                 currentCol = 0;
@@ -1700,6 +2004,7 @@ const htmlTemplate = `<!DOCTYPE html>
 
                 row.forEach(key => {
                     const btn = document.createElement('button');
+                    btn.type = 'button';
                     btn.className = 'key';
                     btn.textContent = key;
                     btn.dataset.key = key.toLowerCase();
@@ -1783,25 +2088,34 @@ const htmlTemplate = `<!DOCTYPE html>
                 return;
             }
 
+            if (submitInFlight) {
+                return;
+            }
+
             const rowIndex = currentRow;
             const guess = currentGuess;
 
             // Lock input while dictionary validation runs.
             gameOver = true;
+            submitInFlight = true;
 
             const guessResp = await submitGuessToServer(guess);
             if (!guessResp.ok) {
                 showToast('Connection error');
+                submitInFlight = false;
                 gameOver = false;
                 return;
             }
 
             if (!guessResp.valid) {
                 shakeRow();
-                showToast('Not in word list');
+                showToast(guessResp.duplicate ? 'Word already guessed' : 'Not in word list');
+                submitInFlight = false;
                 gameOver = false;
                 return;
             }
+
+            submitInFlight = false;
 
             const result = guessResp.result;
 
@@ -1880,13 +2194,27 @@ const htmlTemplate = `<!DOCTYPE html>
             saveGame(currentGuess, false);
         }
 
+        function renderTrophyStats() {
+            document.getElementById('statPlayed').textContent = playerStats.gamesPlayed;
+            document.getElementById('statWon').textContent = playerStats.gamesWon;
+        }
+
         function showTrophy(won) {
             const overlay = document.getElementById('trophyOverlay');
+            const endGameIcon = document.getElementById('endGameIcon');
+            const endGameTitle = document.getElementById('endGameTitle');
+            const stars = document.getElementById('trophyStars');
             overlay.classList.add('show');
+
+            endGameIcon.textContent = won ? '🏆' : '🦊';
+            endGameTitle.textContent = won ? 'Congratulations!' : 'Next time...';
+            stars.style.display = won ? 'flex' : 'none';
 
             document.getElementById('trophySubtitle').textContent = won
                 ? ('You guessed it in ' + (currentRow + 1) + ' ' + (currentRow === 0 ? 'try' : 'tries') + '!')
                 : ('Round complete. Start a new challenge!');
+
+            document.getElementById('confettiContainer').innerHTML = '';
 
             // Build trophy grid
             const trophyGrid = document.getElementById('trophyGrid');
@@ -1910,15 +2238,7 @@ const htmlTemplate = `<!DOCTYPE html>
                 trophyGrid.appendChild(row);
             }
 
-            // Stats
-            document.getElementById('statPlayed').textContent = {{.Stats.GamesPlayed}};
-            document.getElementById('statWon').textContent = {{.Stats.GamesWon}};
-            document.getElementById('statStreak').textContent = {{.Stats.CurrentStreak}};
-            document.getElementById('statMaxStreak').textContent = {{.Stats.MaxStreak}};
-
-            // Answers
-            const answers = document.getElementById('trophyAnswers');
-            answers.innerHTML = '<h4>Previous Answers</h4>';
+            renderTrophyStats();
 
             // Confetti
             if (won) spawnConfetti();
@@ -1928,6 +2248,12 @@ const htmlTemplate = `<!DOCTYPE html>
             document.getElementById('trophyOverlay').classList.remove('show');
             document.getElementById('confettiContainer').innerHTML = '';
             await startPracticeRound();
+        }
+
+        async function closeTrophyOnBackdrop(e) {
+            if (e.target === document.getElementById('trophyOverlay')) {
+                await closeTrophy();
+            }
         }
 
         function resetBoard() {
@@ -1984,6 +2310,7 @@ const htmlTemplate = `<!DOCTYPE html>
                 return {
                     ok: true,
                     valid: !!data.valid,
+                    duplicate: !!data.duplicate,
                     won: !!data.won,
                     result: data.result || []
                 };
@@ -2042,6 +2369,12 @@ const htmlTemplate = `<!DOCTYPE html>
 
         function closeLogin() {
             document.getElementById('loginModal').classList.remove('show');
+        }
+
+        function closeLoginOnBackdrop(e) {
+            if (e.target === document.getElementById('loginModal')) {
+                closeLogin();
+            }
         }
 
         async function doLogin() {
@@ -2152,7 +2485,7 @@ const htmlTemplate = `<!DOCTYPE html>
         async function saveGame(guess, won) {
             if (!isWOTD) return;
             try {
-                await fetch(apiPath('/api/save'), {
+                const resp = await fetch(apiPath('/api/save'), {
                     method: 'POST',
                     headers: jsonHeaders(),
                     body: JSON.stringify({
@@ -2161,6 +2494,21 @@ const htmlTemplate = `<!DOCTYPE html>
                         attempts: currentRow + 1
                     })
                 });
+
+                if (!resp.ok) {
+                    return;
+                }
+
+                const data = await resp.json();
+                if (typeof data.games_played === 'number' && typeof data.games_won === 'number') {
+                    playerStats.gamesPlayed = data.games_played;
+                    playerStats.gamesWon = data.games_won;
+
+                    const trophyOpen = document.getElementById('trophyOverlay').classList.contains('show');
+                    if (trophyOpen) {
+                        renderTrophyStats();
+                    }
+                }
             } catch (e) {
                 console.error('Failed to save game:', e);
             }
@@ -2228,6 +2576,53 @@ func requestHost(r *http.Request) string {
 	return strings.TrimSpace(r.Host)
 }
 
+func normalizeHostForCompare(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	if h == "" {
+		return ""
+	}
+
+	if host, port, err := net.SplitHostPort(h); err == nil {
+		if (port == "80" || port == "443") && host != "" {
+			return host
+		}
+		return net.JoinHostPort(host, port)
+	}
+
+	return h
+}
+
+func requestHostsForOriginCheck(r *http.Request) []string {
+	if r == nil {
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	add := func(raw string, out []string) []string {
+		h := normalizeHostForCompare(raw)
+		if h == "" {
+			return out
+		}
+		if _, ok := seen[h]; ok {
+			return out
+		}
+		seen[h] = struct{}{}
+		return append(out, h)
+	}
+
+	hosts := make([]string, 0, 4)
+	hosts = add(requestHost(r), hosts)
+	hosts = add(r.Host, hosts)
+	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+		if idx := strings.Index(xfh, ","); idx >= 0 {
+			xfh = strings.TrimSpace(xfh[:idx])
+		}
+		hosts = add(xfh, hosts)
+	}
+
+	return hosts
+}
+
 func csrfTokenForSession(sessionID string) string {
 	mac := hmac.New(sha256.New, []byte(appCfg.App.SecretKey))
 	mac.Write([]byte("csrf:" + sessionID))
@@ -2235,20 +2630,48 @@ func csrfTokenForSession(sessionID string) string {
 }
 
 func setCSRFCookie(w http.ResponseWriter, r *http.Request, sessionID string, maxAge int) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     "foxle_csrf",
-		Value:    csrfTokenForSession(sessionID),
-		Path:     appCfg.App.BaseURL,
-		MaxAge:   maxAge,
-		HttpOnly: false,
-		Secure:   isHTTPSRequest(r),
-		SameSite: http.SameSiteLaxMode,
-	})
+	secure := isHTTPSRequest(r)
+	csrfValue := csrfTokenForSession(sessionID)
+	paths := []string{appCfg.App.BaseURL}
+	if appCfg.App.BaseURL != "/" {
+		paths = append(paths, "/")
+	}
+
+	for _, p := range paths {
+		http.SetCookie(w, &http.Cookie{
+			Name:     "foxle_csrf",
+			Value:    csrfValue,
+			Path:     p,
+			MaxAge:   maxAge,
+			HttpOnly: false,
+			Secure:   secure,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
 }
 
 func isSameOriginRequest(r *http.Request) bool {
-	host := requestHost(r)
-	if host == "" {
+	hosts := requestHostsForOriginCheck(r)
+	if len(hosts) == 0 {
+		authLogf("isSameOriginRequest false: no request hosts path=%s", func() string {
+			if r == nil || r.URL == nil {
+				return "<nil>"
+			}
+			return r.URL.Path
+		}())
+		return false
+	}
+
+	matches := func(raw string) bool {
+		candidate := normalizeHostForCompare(raw)
+		if candidate == "" {
+			return false
+		}
+		for _, h := range hosts {
+			if strings.EqualFold(candidate, h) {
+				return true
+			}
+		}
 		return false
 	}
 
@@ -2256,42 +2679,64 @@ func isSameOriginRequest(r *http.Request) bool {
 	if origin != "" {
 		u, err := url.Parse(origin)
 		if err != nil {
+			authLogf("isSameOriginRequest false: invalid origin=%s hosts=%v", redactHost(origin), hosts)
 			return false
 		}
-		return strings.EqualFold(u.Host, host)
+		ok := matches(u.Host)
+		authLogf("isSameOriginRequest origin host=%s hosts=%v result=%v", redactHost(u.Host), hosts, ok)
+		return ok
 	}
 
 	referer := strings.TrimSpace(r.Header.Get("Referer"))
 	if referer != "" {
 		u, err := url.Parse(referer)
 		if err != nil {
+			authLogf("isSameOriginRequest false: invalid referer=%s hosts=%v", redactHost(referer), hosts)
 			return false
 		}
-		return strings.EqualFold(u.Host, host)
+		ok := matches(u.Host)
+		authLogf("isSameOriginRequest referer host=%s hosts=%v result=%v", redactHost(u.Host), hosts, ok)
+		return ok
 	}
+
+	authLogf("isSameOriginRequest false: neither Origin nor Referer present hosts=%v", hosts)
 
 	return false
 }
 
 func validateCSRF(r *http.Request, sessionID string) bool {
 	if sessionID == "" {
+		authLogf("validateCSRF false: empty sessionID")
 		return false
 	}
 	if !isSameOriginRequest(r) {
+		authLogf("validateCSRF false: same-origin check failed path=%s", r.URL.Path)
 		return false
 	}
 	csrfHeader := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
-	csrfCookie, err := r.Cookie("foxle_csrf")
-	if err != nil {
-		return false
-	}
 	expected := csrfTokenForSession(sessionID)
 	if subtle.ConstantTimeCompare([]byte(csrfHeader), []byte(expected)) != 1 {
+		authLogf("validateCSRF false: header mismatch path=%s sessionID=%s header=%s expected=%s", r.URL.Path, redactToken(sessionID), redactToken(csrfHeader), redactToken(expected))
 		return false
 	}
-	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(csrfCookie.Value)), []byte(expected)) != 1 {
+	matchesCookie := false
+	csrfCookieCount := 0
+	for _, c := range r.Cookies() {
+		if c.Name != "foxle_csrf" {
+			continue
+		}
+		csrfCookieCount++
+		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(c.Value)), []byte(expected)) == 1 {
+			matchesCookie = true
+			break
+		}
+	}
+	if !matchesCookie {
+		authLogf("validateCSRF false: no matching csrf cookie path=%s sessionID=%s csrfCookies=%d expected=%s", r.URL.Path, redactToken(sessionID), csrfCookieCount, redactToken(expected))
 		return false
 	}
+
+	authLogf("validateCSRF ok path=%s sessionID=%s csrfCookies=%d", r.URL.Path, redactToken(sessionID), csrfCookieCount)
 
 	return true
 }
@@ -2336,15 +2781,23 @@ func isHTTPSRequest(r *http.Request) bool {
 }
 
 func setSessionCookie(w http.ResponseWriter, r *http.Request, name, value string, maxAge int) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     name,
-		Value:    value,
-		Path:     appCfg.App.BaseURL,
-		MaxAge:   maxAge,
-		HttpOnly: true,
-		Secure:   isHTTPSRequest(r),
-		SameSite: http.SameSiteLaxMode,
-	})
+	secure := isHTTPSRequest(r)
+	paths := []string{appCfg.App.BaseURL}
+	if appCfg.App.BaseURL != "/" {
+		paths = append(paths, "/")
+	}
+
+	for _, p := range paths {
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    value,
+			Path:     p,
+			MaxAge:   maxAge,
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
 }
 
 func parseTemplate() error {
@@ -2394,6 +2847,10 @@ func main() {
 	// Serve static files
 	staticPrefix := withBase(baseURL, "/static/")
 	mux.Handle(staticPrefix, http.StripPrefix(staticPrefix, http.FileServer(http.Dir("static"))))
+	if baseURL != "/" {
+		// Compatibility route for proxies that strip base prefix before forwarding.
+		mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir("static"))))
+	}
 
 	// Routes
 	homePath := withBase(baseURL, "/")
@@ -2402,13 +2859,8 @@ func main() {
 	} else {
 		mux.HandleFunc(baseURL, serveHome)
 		mux.HandleFunc(homePath, serveHome)
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/" {
-				http.Redirect(w, r, homePath, http.StatusTemporaryRedirect)
-				return
-			}
-			http.NotFound(w, r)
-		})
+		// Also serve root paths so deployments behind prefix-stripping proxies work.
+		mux.HandleFunc("/", serveHome)
 	}
 
 	mux.HandleFunc(withBase(baseURL, "/api/login"), handleLogin)
@@ -2418,6 +2870,15 @@ func main() {
 	mux.HandleFunc(withBase(baseURL, "/api/validate"), handleValidate)
 	mux.HandleFunc(withBase(baseURL, "/api/practice-word"), handlePracticeWord)
 	mux.HandleFunc(withBase(baseURL, "/api/guess"), handleGuess)
+	if baseURL != "/" {
+		mux.HandleFunc("/api/login", handleLogin)
+		mux.HandleFunc("/api/save", handleSave)
+		mux.HandleFunc("/api/history", handleHistory)
+		mux.HandleFunc("/api/word", handleWord)
+		mux.HandleFunc("/api/validate", handleValidate)
+		mux.HandleFunc("/api/practice-word", handlePracticeWord)
+		mux.HandleFunc("/api/guess", handleGuess)
+	}
 
 	// Start server
 	addr := ":" + cfg.App.Port
@@ -2466,11 +2927,7 @@ func serveHome(w http.ResponseWriter, r *http.Request) {
 	cfg := appCfg
 	db := appDB
 
-	sessionToken := ""
-	if cookie, err := r.Cookie("foxle_session"); err == nil {
-		sessionToken = cookie.Value
-	}
-	sessionInfo, sessionID := loadSessionByToken(sessionToken)
+	sessionInfo, sessionID, sessionToken := resolveSessionFromRequest(r)
 	newGuestSession := false
 	if sessionInfo == nil {
 		token, err := createGuestSession()
@@ -2506,9 +2963,7 @@ func serveHome(w http.ResponseWriter, r *http.Request) {
 
 	gameToken := ""
 	if !newGuestSession {
-		if cookie, err := r.Cookie("foxle_game"); err == nil {
-			gameToken = cookie.Value
-		}
+		gameToken = resolveGameTokenFromRequest(r, sessionID)
 	}
 	gameState := getGameSession(sessionID, gameToken)
 	if gameState == nil {
@@ -2531,6 +2986,9 @@ func serveHome(w http.ResponseWriter, r *http.Request) {
 	if sessionInfo != nil && !sessionInfo.IsGuest {
 		stats, _ = db.GetStats(sessionInfo.UserID)
 		username = sessionInfo.Username
+	} else if sessionInfo != nil && sessionInfo.IsGuest {
+		guestStats := guestStatsFromHistory(sessionInfo.GuestHistory)
+		stats = &guestStats
 	}
 	if stats == nil {
 		stats = &UserStats{}
@@ -2587,12 +3045,9 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	currentToken := ""
-	if cookie, err := r.Cookie("foxle_session"); err == nil {
-		currentToken = cookie.Value
-	}
-	_, currentSessionID := loadSessionByToken(currentToken)
+	_, currentSessionID, _ := resolveSessionFromRequest(r)
 	if currentSessionID == "" || !validateCSRF(r, currentSessionID) {
+		authLogf("handleLogin reject: csrf validation failed path=%s remote=%s origin=%s referer=%s host=%s", r.URL.Path, r.RemoteAddr, redactHost(r.Header.Get("Origin")), redactHost(r.Header.Get("Referer")), redactHost(r.Host))
 		jsonResp(w, map[string]string{"error": "CSRF validation failed"}, http.StatusForbidden)
 		return
 	}
@@ -2651,12 +3106,7 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := r.Header.Get("X-Session-Token")
-	if cookie, err := r.Cookie("foxle_session"); err == nil {
-		token = cookie.Value
-	}
-
-	info, sessionID := loadSessionByToken(token)
+	info, sessionID, _ := resolveSessionFromRequest(r)
 	if info == nil {
 		jsonResp(w, map[string]string{"error": "Unauthorized"}, http.StatusUnauthorized)
 		return
@@ -2678,29 +3128,23 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 
 	db := appDB
 
-	gameToken := ""
-	if cookie, err := r.Cookie("foxle_game"); err == nil {
-		gameToken = cookie.Value
-	}
+	gameToken := resolveGameTokenFromRequest(r, sessionID)
 	gs := getGameSession(sessionID, gameToken)
 	if gs == nil {
 		jsonResp(w, map[string]string{"error": "Game session missing"}, http.StatusBadRequest)
 		return
 	}
-	if gs.Saved {
-		jsonResp(w, map[string]string{"status": "saved"}, http.StatusOK)
-		return
-	}
 
 	if info.IsGuest {
-		if gs.IsWOTD {
+		history := append([]GuestHistoryEntry(nil), info.GuestHistory...)
+		if !gs.Saved && gs.IsWOTD {
 			entry := GuestHistoryEntry{
 				Attempts: gs.Attempts,
 				Won:      gs.Won,
 				Guesses:  append([]string(nil), gs.Guesses...),
 				PlayedAt: time.Now().Format(time.RFC3339),
 			}
-			history := append([]GuestHistoryEntry{entry}, info.GuestHistory...)
+			history = append([]GuestHistoryEntry{entry}, history...)
 			if len(history) > 50 {
 				history = history[:50]
 			}
@@ -2709,7 +3153,27 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 			persistGameSession(sessionID, gameToken, gs)
 		}
 
-		jsonResp(w, map[string]string{"status": "saved"}, http.StatusOK)
+		stats := guestStatsFromHistory(history)
+
+		jsonResp(w, map[string]interface{}{
+			"status":       "saved",
+			"games_played": stats.GamesPlayed,
+			"games_won":    stats.GamesWon,
+		}, http.StatusOK)
+		return
+	}
+
+	if gs.Saved {
+		stats, err := db.GetStats(info.UserID)
+		if err != nil {
+			jsonResp(w, map[string]string{"status": "saved"}, http.StatusOK)
+			return
+		}
+		jsonResp(w, map[string]interface{}{
+			"status":       "saved",
+			"games_played": stats.GamesPlayed,
+			"games_won":    stats.GamesWon,
+		}, http.StatusOK)
 		return
 	}
 
@@ -2728,7 +3192,17 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 	gs.Saved = true
 	persistGameSession(sessionID, gameToken, gs)
 
-	jsonResp(w, map[string]string{"status": "saved"}, http.StatusOK)
+	stats, err := db.GetStats(info.UserID)
+	if err != nil {
+		jsonResp(w, map[string]string{"status": "saved"}, http.StatusOK)
+		return
+	}
+
+	jsonResp(w, map[string]interface{}{
+		"status":       "saved",
+		"games_played": stats.GamesPlayed,
+		"games_won":    stats.GamesWon,
+	}, http.StatusOK)
 }
 
 func handleHistory(w http.ResponseWriter, r *http.Request) {
@@ -2737,12 +3211,7 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := r.Header.Get("X-Session-Token")
-	if cookie, err := r.Cookie("foxle_session"); err == nil {
-		token = cookie.Value
-	}
-
-	info, _ := loadSessionByToken(token)
+	info, _, _ := resolveSessionFromRequest(r)
 	if info == nil {
 		jsonResp(w, map[string]string{"error": "Please log in"}, http.StatusUnauthorized)
 		return
@@ -2812,11 +3281,7 @@ func handlePracticeWord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := r.Header.Get("X-Session-Token")
-	if cookie, err := r.Cookie("foxle_session"); err == nil {
-		token = cookie.Value
-	}
-	_, sessionID := loadSessionByToken(token)
+	_, sessionID, _ := resolveSessionFromRequest(r)
 	if sessionID == "" {
 		jsonResp(w, map[string]string{"error": "Unauthorized"}, http.StatusUnauthorized)
 		return
@@ -2833,10 +3298,7 @@ func handlePracticeWord(w http.ResponseWriter, r *http.Request) {
 	}
 
 	word := validWords[idx.Int64()]
-	gameToken := ""
-	if cookie, err := r.Cookie("foxle_game"); err == nil {
-		gameToken = cookie.Value
-	}
+	gameToken := resolveGameTokenFromRequest(r, sessionID)
 	if gameToken == "" {
 		gameToken, _ = createGameSession(sessionID, word, false)
 		setSessionCookie(w, r, "foxle_game", gameToken, 7*24*3600)
@@ -2867,24 +3329,19 @@ func handleGuess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := r.Header.Get("X-Session-Token")
-	if cookie, err := r.Cookie("foxle_session"); err == nil {
-		token = cookie.Value
-	}
-	_, sessionID := loadSessionByToken(token)
+	_, sessionID, _ := resolveSessionFromRequest(r)
 	if sessionID == "" {
+		authLogf("handleGuess reject: unauthorized path=%s remote=%s origin=%s referer=%s host=%s", r.URL.Path, r.RemoteAddr, redactHost(r.Header.Get("Origin")), redactHost(r.Header.Get("Referer")), redactHost(r.Host))
 		jsonResp(w, map[string]string{"error": "Unauthorized"}, http.StatusUnauthorized)
 		return
 	}
 	if !validateCSRF(r, sessionID) {
+		authLogf("handleGuess reject: csrf validation failed path=%s sessionID=%s", r.URL.Path, redactToken(sessionID))
 		jsonResp(w, map[string]string{"error": "CSRF validation failed"}, http.StatusForbidden)
 		return
 	}
 
-	gameToken := ""
-	if cookie, err := r.Cookie("foxle_game"); err == nil {
-		gameToken = cookie.Value
-	}
+	gameToken := resolveGameTokenFromRequest(r, sessionID)
 	gs := getGameSession(sessionID, gameToken)
 	if gs == nil {
 		jsonResp(w, map[string]string{"error": "Game session missing"}, http.StatusBadRequest)
@@ -2893,6 +3350,12 @@ func handleGuess(w http.ResponseWriter, r *http.Request) {
 	if gs.Completed {
 		jsonResp(w, map[string]interface{}{"valid": false, "completed": true}, http.StatusOK)
 		return
+	}
+	for _, priorGuess := range gs.Guesses {
+		if strings.EqualFold(priorGuess, guess) {
+			jsonResp(w, map[string]interface{}{"valid": false, "duplicate": true}, http.StatusOK)
+			return
+		}
 	}
 
 	gs.Attempts++
