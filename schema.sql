@@ -22,8 +22,6 @@ CREATE TABLE IF NOT EXISTS user_stats (
     user_id INTEGER REFERENCES users(id) ON DELETE CASCADE PRIMARY KEY,
     games_played INTEGER DEFAULT 0,
     games_won INTEGER DEFAULT 0,
-    current_streak INTEGER DEFAULT 0,
-    max_streak INTEGER DEFAULT 0,
     last_played TIMESTAMP WITH TIME ZONE
 );
 

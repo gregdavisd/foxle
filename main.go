@@ -183,11 +183,9 @@ type GameResult struct {
 }
 
 type UserStats struct {
-	GamesPlayed   int
-	GamesWon      int
-	CurrentStreak int
-	MaxStreak     int
-	LastPlayed    string
+	GamesPlayed int
+	GamesWon    int
+	LastPlayed  string
 }
 
 type SessionInfo struct {
@@ -299,9 +297,9 @@ func (d *Database) AuthenticateOrCreateUser(username, password string) (int, err
 func (d *Database) GetStats(userID int) (*UserStats, error) {
 	stats := &UserStats{}
 	err := d.QueryRow(
-		"SELECT games_played, games_won, current_streak, max_streak, COALESCE(last_played::text, '') FROM user_stats WHERE user_id = $1",
+		"SELECT games_played, games_won, COALESCE(last_played::text, '') FROM user_stats WHERE user_id = $1",
 		userID,
-	).Scan(&stats.GamesPlayed, &stats.GamesWon, &stats.CurrentStreak, &stats.MaxStreak, &stats.LastPlayed)
+	).Scan(&stats.GamesPlayed, &stats.GamesWon, &stats.LastPlayed)
 	if err == sql.ErrNoRows {
 		return &UserStats{}, nil
 	}
@@ -333,8 +331,6 @@ func (d *Database) RecordGame(userID int, word string, attempts int, won bool, g
 			`UPDATE user_stats SET 
 				games_played = games_played + 1,
                 games_won = games_won + CASE WHEN $2 THEN 1 ELSE 0 END,
-                current_streak = CASE WHEN $2 THEN current_streak + 1 ELSE 0 END,
-                max_streak = GREATEST(max_streak, CASE WHEN $2 THEN current_streak + 1 ELSE 0 END),
 				last_played = NOW()
 			WHERE user_id = $1`,
 			userID, won,
@@ -1797,10 +1793,6 @@ const htmlTemplate = `<!DOCTYPE html>
         <span class="status-badge {{if .IsWOTD}}badge-wotd{{else}}badge-practice{{end}}" id="gameTypeBadge">
             <span id="badgeIcon">{{if .IsWOTD}}⭐{{else}}🎯{{end}}</span>
             <span id="badgeText">{{if .IsWOTD}}Word of the Day{{else}}Practice Mode{{end}}</span>
-        </span>
-        <span class="status-badge badge-stats">
-            <span>🔥</span>
-            <span id="streakDisplay">{{.Stats.CurrentStreak}}</span>
         </span>
     </div>
 
