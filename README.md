@@ -1,5 +1,7 @@
 # Foxle
 
+![Foxle gameplay, win screen](docs/foxle_win_screen.png)
+
 Foxle is a browser-based five-letter word puzzle game built with Go, server-rendered HTML templates, and PostgreSQL for persistence. It serves a daily puzzle mode plus session-backed play history, user accounts, and practice rounds.
 
 ## Features
